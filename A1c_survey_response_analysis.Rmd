@@ -1,0 +1,1879 @@
+---
+title: "<img src='ARC_Logo.png' style='float: right; width: 250px;'/>**A1c Screening Survey-Response Subgroup Analysis** "
+author: "American Red Cross Biomedical Services"
+date: "`r format(Sys.time(), '%a %d %B %Y')`"
+always_allow_html: true
+output:
+  html_document:
+    self_contained: false
+    code_folding: hide
+    df_print: paged
+  classoption: landscape
+  pdf_document:
+    keep_tex: true
+    latex_engine: xelatex
+  fig_caption: yes
+  keep_md: yes
+---
+
+<p align="center">
+  <img src="A1CTesting.png" width="100%" />
+</p>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  dpi = 96,
+  fig.retina = 1
+)
+
+setwd("E:/ARC/Projects/A1C/data/all/arc_a1c")
+
+library(dplyr)
+library(ggplot2)
+library(gt)
+library(gtsummary)
+library(htmltools)
+library(htmlwidgets)
+library(knitr)
+library(msm)
+library(openxlsx)
+library(readr)
+library(readxl)
+library(scales)
+library(sf)
+library(spdep)
+library(stringr)
+library(tidyr)
+library(tigris)
+
+customeTheme <- theme(
+  title = element_text(size = 11),
+  axis.title.x = element_text(size = 12),
+  axis.text.x = element_text(size = 12),
+  axis.title.y = element_text(size = 12)
+)
+
+medical_history_cols <- c(
+  "cancer", "cardiorespiratory", "coagulopathy", "teratogen",
+  "anticoagulants", "deferral_meds", "hypertension", "unwell",
+  "splenectomy_tcpenia", "read_edu_mat"
+)
+
+make_missing_last <- function(x, levels = NULL) {
+  x_chr <- as.character(x)
+  x_chr[is.na(x_chr) | trimws(x_chr) == ""] <- "Missing"
+
+  if (is.null(levels)) {
+    levels <- c(unique(x_chr[x_chr != "Missing"]), "Missing")
+  } else {
+    levels <- c(levels, "Missing")
+  }
+
+  factor(x_chr, levels = unique(levels))
+}
+
+format_county_geoid <- function(x) {
+  x_chr <- trimws(as.character(x))
+  x_chr <- sub("\\.0$", "", x_chr)
+  stringr::str_pad(x_chr, width = 5, side = "left", pad = "0")
+}
+
+simplify_leaflet_sf <- function(x, keep_cols, tolerance_m = 2500) {
+  x <- x %>%
+    dplyr::select(dplyr::any_of(keep_cols), geometry)
+
+  if (!nrow(x)) {
+    return(sf::st_transform(x, 4326))
+  }
+
+  x %>%
+    sf::st_transform(2163) %>%
+    sf::st_simplify(dTolerance = tolerance_m, preserveTopology = TRUE) %>%
+    sf::st_transform(4326)
+}
+
+recode_raceeth <- function(raceeth, race) {
+  dplyr::case_when(
+    !is.na(raceeth) & trimws(as.character(raceeth)) != "" ~ as.character(raceeth),
+    race %in% c("Caucasian") ~ "White",
+    race %in% c("African American") ~ "Black",
+    race %in% c("Hispanic") ~ "Hispanic Origin",
+    race %in% c("Asian", "Mix", "Native American", "Other", "Prefer not to answer", "") ~ "Asian/AIAN/other",
+    TRUE ~ NA_character_
+  )
+}
+
+derive_bp_category <- function(sbp, dbp) {
+  dplyr::case_when(
+    is.na(sbp) & is.na(dbp) ~ NA_character_,
+    (!is.na(sbp) & sbp > 180) | (!is.na(dbp) & dbp > 120) ~ "Hypertensive crisis",
+    (!is.na(sbp) & sbp >= 140) | (!is.na(dbp) & dbp >= 90) ~ "Hypertension stage 2",
+    (!is.na(sbp) & sbp >= 130) | (!is.na(dbp) & dbp >= 80) ~ "Hypertension stage 1",
+    !is.na(sbp) & !is.na(dbp) & sbp >= 120 & sbp < 130 & dbp < 80 ~ "Elevated",
+    !is.na(sbp) & !is.na(dbp) & sbp < 120 & dbp < 80 ~ "Normal",
+    TRUE ~ NA_character_
+  )
+}
+
+plot_stratified_glycemic <- function(df, strata_var, strata_levels = NULL, title_text, caption_text = NULL) {
+  strata_sym <- rlang::sym(strata_var)
+
+  plot_df <- df %>%
+    dplyr::filter(
+      !is.na(age_group),
+      !is.na(glycemic_category),
+      glycemic_category %in% c("Normoglycemia", "Prediabetes", "Diabetes")
+    ) %>%
+    dplyr::mutate(
+      strata = as.character(!!strata_sym),
+      strata = dplyr::if_else(trimws(strata) == "", NA_character_, strata)
+    ) %>%
+    dplyr::filter(!is.na(strata))
+
+  if (!is.null(strata_levels)) {
+    plot_df <- plot_df %>%
+      dplyr::mutate(strata = factor(strata, levels = strata_levels)) %>%
+      dplyr::filter(!is.na(strata))
+  } else {
+    plot_df <- plot_df %>%
+      dplyr::mutate(strata = factor(strata))
+  }
+
+  plot_counts <- plot_df %>%
+    dplyr::count(age_group, strata, glycemic_category, name = "group_count") %>%
+    dplyr::left_join(
+      plot_df %>%
+        dplyr::count(age_group, strata, name = "total_donors"),
+      by = c("age_group", "strata")
+    ) %>%
+    dplyr::mutate(percentage = group_count / total_donors)
+
+  glycemic_tab <- xtabs(
+    ~ interaction(age_group, strata) + glycemic_category,
+    data = plot_df %>%
+      dplyr::mutate(
+        glycemic_category = droplevels(
+          factor(glycemic_category, levels = c("Normoglycemia", "Prediabetes", "Diabetes"))
+        )
+      )
+  )
+
+  chisq_p <- tryCatch(
+    suppressWarnings(chisq.test(glycemic_tab)$p.value),
+    error = function(e) NA_real_
+  )
+
+  ggplot(plot_counts, aes(x = age_group, y = percentage)) +
+    geom_bar(
+      aes(color = glycemic_category, fill = glycemic_category),
+      stat = "identity",
+      position = position_dodge2(0.8),
+      width = 0.7
+    ) +
+    facet_wrap(~ strata) +
+    geom_text(
+      aes(
+        label = paste0(round(100 * percentage, 1), "%"),
+        group = glycemic_category
+      ),
+      position = position_dodge(0.8),
+      vjust = 0,
+      hjust = -0.1,
+      size = 3.4
+    ) +
+    coord_flip() +
+    scale_fill_brewer(palette = "YlOrRd", direction = 1) +
+    scale_color_brewer(palette = "YlOrRd", direction = 1) +
+    guides(fill = guide_legend(reverse = TRUE), color = guide_legend(reverse = TRUE)) +
+    scale_y_continuous(labels = scales::percent, limits = c(0, 1.05)) +
+    labs(
+      title = title_text,
+      subtitle = paste(
+        "Survey-response cohort (n =",
+        scales::comma(nrow(plot_df)),
+        "); chi-square p",
+        scales::pvalue(chisq_p, accuracy = 0.001)
+      ),
+      caption = caption_text,
+      x = "donor age group",
+      y = "percentage of screening observations"
+    ) +
+    customeTheme +
+    theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      axis.ticks.y = element_blank(),
+      axis.text.y = element_text(angle = 0, vjust = 0.5, hjust = 0.5),
+      title = element_text(size = 11),
+      legend.position = "right",
+      rect = element_rect(fill = "transparent"),
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor.y = element_blank(),
+      text = element_text(size = 12),
+      panel.background = element_rect(fill = "transparent", colour = NA),
+      plot.background = element_rect(fill = "transparent", colour = NA),
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank()
+    )
+}
+
+build_repeat_sankey_widget <- function(links_df, nodes_df, value_col, band_label_col, units) {
+  link_data <- links_df %>%
+    dplyr::mutate(
+      source = match(from, nodes_df$id) - 1L,
+      target = match(to, nodes_df$id) - 1L,
+      value = .data[[value_col]]
+    ) %>%
+    dplyr::select(
+      source, target, value, observed_pct_label, model_pct_label,
+      n_transitions, link_group, label_pos, label_dy,
+      band_label = dplyr::all_of(band_label_col)
+    )
+
+  sankey_plot <- networkD3::sankeyNetwork(
+    Links = link_data,
+    Nodes = nodes_df,
+    Source = "source",
+    Target = "target",
+    Value = "value",
+    NodeID = "name",
+    units = units,
+    fontSize = 13,
+    nodeWidth = 28,
+    width = 900,
+    height = 420,
+    sinksRight = TRUE
+  )
+
+  htmlwidgets::onRender(
+    sankey_plot,
+    '
+    function(el, x, data) {
+      setTimeout(function() {
+        var svg = d3.select(el).select("svg");
+        var links = svg.selectAll(".link");
+        var lookup = {};
+
+        links
+          .style("stroke", function(d) {
+            return d.target.name.indexOf("Diabetes") !== -1
+              ? "rgba(180, 75, 62, 0.55)"
+              : d.target.name.indexOf("Normoglycemia") !== -1
+                ? "rgba(91, 142, 125, 0.48)"
+                : "rgba(211, 156, 63, 0.55)";
+          })
+          .style("stroke-opacity", 1);
+
+        data.keys.forEach(function(key, idx) {
+          lookup[key] = {
+            band_label: data.band_labels[idx],
+            pos: data.pos[idx],
+            dy: data.dy[idx],
+            tooltip: data.tooltips[idx]
+          };
+        });
+
+        links.each(function(d) {
+          var key = d.source.name + "|" + d.target.name;
+          var meta = lookup[key] || { tooltip: "" };
+          d3.select(this).select("title").remove();
+          d3.select(this).append("title").text(meta.tooltip);
+        });
+
+        svg.selectAll(".repeat-pmatrix-label-layer").remove();
+
+        var labelLayer = svg.append("g")
+          .attr("class", "repeat-pmatrix-label-layer");
+
+        labelLayer.selectAll("text")
+          .data(links.data())
+          .enter()
+          .append("text")
+          .attr("x", function(d, i) {
+            var key = d.source.name + "|" + d.target.name;
+            var meta = lookup[key] || { pos: 0.5, dy: 0 };
+            var path = links.nodes()[i];
+            var point = path.getPointAtLength(path.getTotalLength() * meta.pos);
+            return point.x;
+          })
+          .attr("y", function(d, i) {
+            var key = d.source.name + "|" + d.target.name;
+            var meta = lookup[key] || { pos: 0.5, dy: 0 };
+            var path = links.nodes()[i];
+            var point = path.getPointAtLength(path.getTotalLength() * meta.pos);
+            return point.y + meta.dy;
+          })
+          .attr("text-anchor", "middle")
+          .attr("dy", "0.1em")
+          .style("font-size", "11px")
+          .style("font-weight", "600")
+          .style("fill", "#1f2937")
+          .style("paint-order", "stroke")
+          .style("stroke", "white")
+          .style("stroke-width", "3px")
+          .style("stroke-linejoin", "round")
+          .style("pointer-events", "none")
+          .text(function(d) {
+            var key = d.source.name + "|" + d.target.name;
+            return (lookup[key] || {}).band_label || "";
+          });
+      }, 300);
+    }
+    ',
+    data = list(
+      keys = paste(
+        nodes_df$name[match(links_df$from, nodes_df$id)],
+        nodes_df$name[match(links_df$to, nodes_df$id)],
+        sep = "|"
+      ),
+      band_labels = links_df[[band_label_col]],
+      pos = links_df$label_pos,
+      dy = links_df$label_dy,
+      tooltips = links_df$tooltip_text
+    )
+  )
+}
+
+load("a1c_all.Rdata")
+load("a1c_all_a1cdemo.Rdata")
+load("survey_a1c_demo.Rdata")
+
+if (is.environment(survey_a1c_demo) && exists("survey_a1c_demo", envir = survey_a1c_demo)) {
+  survey_a1c_demo <- get("survey_a1c_demo", envir = survey_a1c_demo)
+}
+
+survey_cross_section <- survey_a1c_demo %>%
+  dplyr::mutate(
+    age = suppressWarnings(as.numeric(age)),
+    a1c = suppressWarnings(as.numeric(a1c)),
+    SBP = dplyr::coalesce(
+      suppressWarnings(as.numeric(SBP)),
+      suppressWarnings(as.numeric(stringr::str_match(BP, "^(\\d{2,3})/(\\d{2,3})$")[, 2]))
+    ),
+    DBP = dplyr::coalesce(
+      suppressWarnings(as.numeric(DBP)),
+      suppressWarnings(as.numeric(stringr::str_match(BP, "^(\\d{2,3})/(\\d{2,3})$")[, 3]))
+    ),
+    BP_category = derive_bp_category(SBP, DBP),
+    BP_category = factor(
+      BP_category,
+      levels = c(
+        "Normal", "Elevated", "Hypertension stage 1",
+        "Hypertension stage 2", "Hypertensive crisis"
+      )
+    ),
+    dplyr::across(dplyr::all_of(medical_history_cols), ~ ifelse(is.na(.x), 0, .x)),
+    raceeth = recode_raceeth(raceeth, race),
+    glycemic_category = dplyr::case_when(
+      is.na(a1c) ~ NA_character_,
+      a1c < 5.7 ~ "Normoglycemia",
+      a1c >= 5.7 & a1c < 6.5 ~ "Prediabetes",
+      a1c >= 6.5 ~ "Diabetes"
+    ),
+    glycemic_category = factor(
+      glycemic_category,
+      levels = c("Normoglycemia", "Prediabetes", "Diabetes")
+    ),
+    zip5 = stringr::str_pad(
+      stringr::str_extract(as.character(zip), "\\d{1,5}"),
+      width = 5,
+      side = "left",
+      pad = "0"
+    ),
+    donor_type = dplyr::case_when(
+      ftd == "Y" ~ "First-time donor",
+      ftd == "N" ~ "Repeat donor",
+      TRUE ~ NA_character_
+    ),
+    donor_type = factor(donor_type, levels = c("First-time donor", "Repeat donor")),
+    cancer_history = dplyr::case_when(
+      cancer == 1 ~ "History of cancer",
+      cancer == 0 ~ "No history of cancer",
+      TRUE ~ NA_character_
+    ),
+    cancer_history = factor(
+      cancer_history,
+      levels = c("No history of cancer", "History of cancer")
+    ),
+    combined_hypertension_status = dplyr::case_when(
+      hypertension == 1 |
+        BP_category %in% c("Hypertension stage 1", "Hypertension stage 2") ~ "Hypertensive",
+      hypertension == 0 ~ "Non-hypertensive",
+      TRUE ~ "Non-hypertensive"
+    ),
+    combined_hypertension_status = factor(
+      combined_hypertension_status,
+      levels = c("Non-hypertensive", "Hypertensive")
+    ),
+    awareness_status = dplyr::case_when(
+      q3_prior_a1c_awareness == "Yes" ~ "Aware",
+      q3_prior_a1c_awareness %in% c("No", "Unsure") ~ "Unaware / unsure",
+      TRUE ~ NA_character_
+    ),
+    awareness_status = factor(
+      awareness_status,
+      levels = c("Aware", "Unaware / unsure")
+    )
+  )
+
+survey_subset_n <- nrow(survey_cross_section)
+survey_subset_distinct_donors <- dplyr::n_distinct(survey_cross_section$id)
+survey_responder_ids <- sort(unique(stats::na.omit(survey_cross_section$id)))
+
+survey_donor_awareness_lookup <- survey_cross_section %>%
+  dplyr::filter(!is.na(id), !is.na(awareness_status)) %>%
+  dplyr::count(id, awareness_status, name = "n_responses") %>%
+  dplyr::group_by(id) %>%
+  dplyr::mutate(
+    max_n = max(n_responses, na.rm = TRUE),
+    tied_top = sum(n_responses == max_n, na.rm = TRUE)
+  ) %>%
+  dplyr::filter(n_responses == max_n) %>%
+  dplyr::slice_head(n = 1) %>%
+  dplyr::ungroup() %>%
+  dplyr::transmute(
+    id,
+    donor_awareness_status = dplyr::if_else(
+      tied_top > 1L,
+      "Mixed awareness responses",
+      as.character(awareness_status)
+    )
+  ) %>%
+  dplyr::mutate(
+    donor_awareness_status = factor(
+      donor_awareness_status,
+      levels = c("Aware", "Unaware / unsure", "Mixed awareness responses")
+    )
+  )
+
+geo_context <- tryCatch({
+  options(tigris_use_cache = TRUE)
+
+  donor_geo <- survey_cross_section %>%
+    dplyr::filter(!is.na(zip5))
+
+  zip_prefixes <- sort(unique(substr(donor_geo$zip5, 1, 3)))
+
+  zcta_sf <- tigris::zctas(
+    cb = TRUE,
+    starts_with = zip_prefixes,
+    year = 2020,
+    class = "sf"
+  )
+
+  counties_sf <- tigris::counties(
+    cb = TRUE,
+    year = 2020,
+    class = "sf"
+  ) %>%
+    dplyr::filter(!STATEFP %in% c("60", "66", "69", "72", "78"))
+
+  states_sf <- tigris::states(
+    cb = TRUE,
+    year = 2020,
+    class = "sf"
+  ) %>%
+    dplyr::filter(!STUSPS %in% c("AS", "GU", "MP", "PR", "VI"))
+
+  state_lookup <- states_sf %>%
+    sf::st_drop_geometry() %>%
+    dplyr::select(STATEFP, STUSPS)
+
+  urban_rural_county_lookup <- readxl::read_excel("urban rural classification CDC.xlsx") %>%
+    {
+      names(.)[names(.) == "2023 Code"] <- "urban_code"
+      .
+    } %>%
+    dplyr::transmute(
+      GEOID = format_county_geoid(Location),
+      urban_rural_group = dplyr::case_when(
+        substr(as.character(urban_code), 1, 1) %in% c("1", "2", "3", "4") ~ "Urban",
+        substr(as.character(urban_code), 1, 1) %in% c("5", "6") ~ "Rural",
+        TRUE ~ "Unknown"
+      )
+    )
+
+  svi_county <- readr::read_csv("SVI_2022_US_county.csv", show_col_types = FALSE) %>%
+    dplyr::transmute(
+      GEOID = format_county_geoid(FIPS),
+      svi_overall = as.numeric(RPL_THEMES),
+      svi_theme1 = as.numeric(SPL_THEME1)
+    )
+
+  zip_id_col <- intersect(c("ZCTA5CE20", "GEOID20", "ZCTA5CE10"), names(zcta_sf))[1]
+
+  zcta_to_county_lookup <- zcta_sf %>%
+    sf::st_transform(5070) %>%
+    sf::st_point_on_surface() %>%
+    sf::st_transform(sf::st_crs(counties_sf)) %>%
+    sf::st_join(counties_sf %>% dplyr::select(GEOID), left = FALSE) %>%
+    sf::st_drop_geometry() %>%
+    dplyr::transmute(
+      zip5 = .data[[zip_id_col]],
+      GEOID = .data[["GEOID"]]
+    ) %>%
+    dplyr::distinct(zip5, .keep_all = TRUE)
+
+  list(
+    zcta_to_county_lookup = zcta_to_county_lookup,
+    urban_rural_county_lookup = urban_rural_county_lookup,
+    svi_county = svi_county,
+    counties_sf = counties_sf,
+    states_sf = states_sf,
+    state_lookup = state_lookup
+  )
+}, error = function(e) {
+  list(error = conditionMessage(e))
+})
+
+survey_geo_cross_section <- if (!is.null(geo_context$error)) {
+  list(error = geo_context$error)
+} else {
+  survey_cross_section %>%
+    dplyr::left_join(geo_context$zcta_to_county_lookup, by = "zip5") %>%
+    dplyr::left_join(geo_context$urban_rural_county_lookup, by = "GEOID") %>%
+    dplyr::mutate(
+      urban_rural_group = dplyr::if_else(
+        urban_rural_group %in% c("Urban", "Rural"),
+        urban_rural_group,
+        NA_character_
+      ),
+      urban_rural_group = factor(urban_rural_group, levels = c("Urban", "Rural"))
+    )
+}
+```
+
+## <span style="font-size: 0.65em;"><strong>Survey-Response Subgroup Analysis of HbA1c Screening in US Blood Donors 2025-2026</strong><br><span style="font-size: 0.85em;">Restricted to survey-linked screening observations with nonmissing response</span></span> {.tabset .tabset-fade .tabset-pills}
+### Aim
+- To summarize donor characteristics and glycemic-pattern heterogeneity within the survey-response subgroup by prior awareness versus lack of awareness.
+- This report is restricted to `r scales::comma(survey_subset_n)` survey-linked screening observations from `r scales::comma(survey_subset_distinct_donors)` distinct donors with nonmissing survey response.
+
+### Methods
+This analysis uses the linked survey-response dataset `survey_a1c_demo` as the cross-sectional analytic cohort. Because the survey-linked file contains `r scales::comma(survey_subset_n)` screening observations rather than one record per unique donor, the donor-characteristics, glycemic-category, decision-tree, and geographic analyses are reported for the survey-linked screening subset directly. Prior awareness was defined from `q3_prior_a1c_awareness`, with `Yes` classified as aware and `No` or `Unsure` classified as unaware or unsure. The disease-progression tab restricts the full longitudinal donor file to donors who appear in this survey-response subgroup and then summarizes repeated HbA1c transitions after stratifying donors by their survey-derived awareness group. Donors with mixed awareness responses across survey-linked records are excluded from the repeat-donor awareness-stratified model.
+
+### Analysis {.tabset}
+#### donor characteristics
+This table summarizes the survey-response subgroup by prior awareness status.
+
+```{r donor-characteristics}
+survey_t0_data <- survey_cross_section %>%
+  dplyr::filter(!is.na(awareness_status)) %>%
+  dplyr::mutate(
+    awareness_status = factor(
+      awareness_status,
+      levels = c("Aware", "Unaware / unsure")
+    ),
+    gender = make_missing_last(gender, c("F", "M")),
+    raceeth = make_missing_last(
+      raceeth,
+      c("White", "Black", "Hispanic Origin", "Asian/AIAN/other")
+    ),
+    age_group = make_missing_last(age_group, c("-29", "30-54", "55-")),
+    ftd = make_missing_last(ftd, c("N", "Y")),
+    glycemic_category = make_missing_last(
+      glycemic_category,
+      c("Normoglycemia", "Prediabetes", "Diabetes")
+    ),
+    BP_category = make_missing_last(
+      BP_category,
+      c(
+        "Normal",
+        "Elevated",
+        "Hypertension stage 1",
+        "Hypertension stage 2",
+        "Hypertensive crisis"
+      )
+    )
+  )
+
+survey_t0 <- survey_t0_data %>%
+  tbl_summary(
+    by = awareness_status,
+    include = c(
+      gender, raceeth, age, age_group, ftd, glycemic_category, Hb,
+      SBP, DBP, BP_category, cancer, hypertension, cardiorespiratory,
+      coagulopathy, teratogen, anticoagulants, deferral_meds, splenectomy_tcpenia
+    ),
+    label = list(
+      age_group = "age group",
+      ftd = "first-time donor",
+      raceeth = "race/ethnicity",
+      glycemic_category = "glycemic status",
+      BP_category = "BP range",
+      Hb = "hemoglobin%",
+      cardiorespiratory = "heart/lung condition",
+      teratogen = "on teratogens",
+      anticoagulants = "on anticoagulants",
+      deferral_meds = "on deferral medications",
+      splenectomy_tcpenia = "h/o splenectomy/thrombocytopenia",
+      hypertension = "h/o hypertension"
+    ),
+    missing = "no",
+    percent = "column"
+  ) %>%
+  add_stat_label() %>%
+  add_p() %>%
+  add_variable_group_header(
+    header = "Medical History",
+    variables = c(
+      "cancer", "hypertension", "cardiorespiratory", "coagulopathy",
+      "teratogen", "anticoagulants", "deferral_meds", "splenectomy_tcpenia"
+    )
+  ) %>%
+  modify_caption("Survey-response donor demographics by prior awareness status")
+
+medical_history_vars <- c(
+  "cancer", "hypertension", "cardiorespiratory", "coagulopathy",
+  "teratogen", "anticoagulants", "deferral_meds", "splenectomy_tcpenia"
+)
+
+gray_header_rows <- which(
+  survey_t0$table_body$row_type == "label" &
+    !survey_t0$table_body$variable %in% medical_history_vars
+)
+medical_history_header_rows <- which(survey_t0$table_body$label == "Medical History")
+medical_history_detail_rows <- which(survey_t0$table_body$variable %in% medical_history_vars)
+
+survey_t0 %>%
+  as_gt() %>%
+  gt::tab_style(
+    style = list(
+      gt::cell_fill(color = "#F2F2F2"),
+      gt::cell_borders(sides = "top", color = "black", weight = gt::px(1))
+    ),
+    locations = gt::cells_body(rows = gray_header_rows)
+  ) %>%
+  gt::tab_style(
+    style = list(
+      gt::cell_fill(color = "#F2F2F2"),
+      gt::cell_borders(sides = "top", color = "black", weight = gt::px(1))
+    ),
+    locations = gt::cells_body(rows = medical_history_header_rows)
+  ) %>%
+  gt::tab_style(
+    style = gt::cell_borders(
+      sides = "top",
+      color = "#D9D9D9",
+      weight = gt::px(1)
+    ),
+    locations = gt::cells_body(rows = medical_history_detail_rows)
+  )
+```
+
+#### glycemic category {.tabset}
+##### by awareness status
+```{r glycemic-by-awareness}
+plot_stratified_glycemic(
+  df = survey_cross_section,
+  strata_var = "awareness_status",
+  strata_levels = c("Aware", "Unaware / unsure"),
+  title_text = "Glycemic status by age group stratified by prior awareness status",
+  caption_text = "Awareness status is derived from q3: Yes = aware; No or Unsure = unaware / unsure."
+)
+```
+
+#### diabetes detection yield by prior awareness status
+```{r awareness-pr-style-prep, include=FALSE}
+awareness_pr_style_results <- tryCatch({
+  detection_df <- survey_cross_section %>%
+    dplyr::filter(
+      !is.na(awareness_status),
+      !is.na(glycemic_category),
+      glycemic_category %in% c("Normoglycemia", "Prediabetes", "Diabetes")
+    ) %>%
+    dplyr::mutate(diabetes_flag = as.integer(glycemic_category == "Diabetes"))
+
+  total_diabetes_cases <- sum(detection_df$diabetes_flag, na.rm = TRUE)
+  overall_prevalence <- mean(detection_df$diabetes_flag, na.rm = TRUE)
+
+  if (nrow(detection_df) == 0 || total_diabetes_cases == 0) {
+    stop("No survey-linked donors with nonmissing awareness and glycemic category were available.")
+  }
+
+  pr_style_summary <- detection_df %>%
+    dplyr::group_by(awareness_status) %>%
+    dplyr::summarise(
+      donors_screened = dplyr::n(),
+      diabetes_cases = sum(diabetes_flag, na.rm = TRUE),
+      precision = mean(diabetes_flag, na.rm = TRUE),
+      recall = diabetes_cases / total_diabetes_cases,
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      awareness_status = factor(
+        awareness_status,
+        levels = c("Aware", "Unaware / unsure")
+      ),
+      lift_vs_overall = precision / overall_prevalence,
+      point_label = paste0(
+        awareness_status,
+        "\n",
+        scales::comma(diabetes_cases), " diabetes cases among ",
+        scales::comma(donors_screened), " donors"
+      )
+    ) %>%
+    dplyr::arrange(awareness_status)
+
+  list(
+    summary = pr_style_summary,
+    total_donors = nrow(detection_df),
+    total_diabetes_cases = total_diabetes_cases,
+    overall_prevalence = overall_prevalence
+  )
+}, error = function(e) {
+  list(error = conditionMessage(e))
+})
+```
+
+```{r awareness-pr-style-plot, fig.width=8.5, fig.height=6}
+if (!is.null(awareness_pr_style_results$error)) {
+  plot.new()
+  text(0.5, 0.55, "Awareness comparison plot unavailable.", cex = 1.1)
+  text(0.5, 0.45, paste("Reason:", awareness_pr_style_results$error), cex = 0.9)
+} else {
+  pr_style_plot_df <- awareness_pr_style_results$summary %>%
+    dplyr::mutate(
+      label_nudge_x = c(0.06, 0.07),
+      label_nudge_y = c(0.012, 0.014)
+    )
+
+  ggplot(
+    pr_style_plot_df,
+    aes(
+      x = recall,
+      y = precision,
+      color = awareness_status,
+      fill = awareness_status
+    )
+  ) +
+    geom_hline(
+      yintercept = awareness_pr_style_results$overall_prevalence,
+      linetype = "dashed",
+      color = "#6B7A8F",
+      linewidth = 0.8
+    ) +
+    geom_segment(
+      aes(x = recall, xend = recall, y = 0, yend = precision),
+      linewidth = 0.8,
+      alpha = 0.55,
+      show.legend = FALSE
+    ) +
+    geom_segment(
+      aes(x = 0, xend = recall, y = precision, yend = precision),
+      linewidth = 0.8,
+      alpha = 0.55,
+      show.legend = FALSE
+    ) +
+    geom_point(size = 4.2, shape = 21, stroke = 1.1) +
+    ggrepel::geom_label_repel(
+      aes(label = point_label),
+      nudge_x = pr_style_plot_df$label_nudge_x,
+      nudge_y = pr_style_plot_df$label_nudge_y,
+      hjust = 0,
+      size = 3.1,
+      label.size = 0.15,
+      label.padding = grid::unit(0.12, "lines"),
+      min.segment.length = 0,
+      direction = "both"
+    ) +
+    annotate(
+      "label",
+      x = 0.82,
+      y = min(0.98, awareness_pr_style_results$overall_prevalence + 0.035),
+      label = paste0(
+        "Overall diabetes prevalence = ",
+        scales::percent(awareness_pr_style_results$overall_prevalence, accuracy = 0.1)
+      ),
+      size = 3.1,
+      fill = "white",
+      label.size = 0.15
+    ) +
+    scale_x_continuous(
+      limits = c(0, 1),
+      labels = scales::percent_format(accuracy = 1),
+      expand = expansion(mult = c(0.02, 0.04))
+    ) +
+    scale_y_continuous(
+      limits = c(0, 0.25),
+      labels = scales::percent_format(accuracy = 1),
+      expand = expansion(mult = c(0.02, 0.04))
+    ) +
+    scale_color_manual(values = c("Aware" = "#C97C10", "Unaware / unsure" = "#2C6E91")) +
+    scale_fill_manual(values = c("Aware" = "#F1B24A", "Unaware / unsure" = "#68A8C8")) +
+    labs(
+      title = "Precision-recall style comparison of diabetes detection by prior awareness status",
+      subtitle = paste0(
+        "Precision = observed diabetes prevalence within the awareness group; recall = share of all ",
+        scales::comma(awareness_pr_style_results$total_diabetes_cases),
+        " diabetes cases contributed by that group"
+      ),
+      x = "Recall: share of all screened diabetes cases",
+      y = "Precision: diabetes cases per donor screened",
+      color = NULL,
+      fill = NULL,
+      caption = "A higher point indicates more diabetes cases detected per donor screened. A point farther right indicates a larger share of all detected diabetes cases."
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title.position = "plot",
+      plot.caption.position = "plot",
+      legend.position = "top"
+    )
+}
+```
+
+```{r awareness-pr-style-table}
+if (!is.null(awareness_pr_style_results$error)) {
+  cat("Awareness comparison summary unavailable.\n")
+} else {
+  awareness_pr_style_results$summary %>%
+    dplyr::transmute(
+      `Prior awareness status` = awareness_status,
+      `Donors screened` = scales::comma(donors_screened),
+      `Detected diabetes cases` = scales::comma(diabetes_cases),
+      `Precision` = scales::percent(precision, accuracy = 0.1),
+      `Recall` = scales::percent(recall, accuracy = 0.1),
+      `Lift vs overall prevalence` = paste0(round(lift_vs_overall, 2), "x")
+    ) %>%
+    gt::gt() %>%
+    gt::tab_header(
+      title = md("**Observed diabetes detection yield by prior awareness status**"),
+      subtitle = paste0(
+        "Survey-linked donors with nonmissing awareness and glycemic category (n = ",
+        scales::comma(awareness_pr_style_results$total_donors),
+        ")"
+      )
+    ) %>%
+    gt::cols_align(align = "center", columns = gt::everything()) %>%
+    gt::tab_source_note(
+      source_note = md(
+        "Precision is the observed percentage of screened donors with diabetes within each awareness group; recall is the percentage of all detected diabetes cases contributed by that group."
+      )
+    )
+}
+```
+
+```{r awareness-pr-style-interpretation, results='asis'}
+if (!is.null(awareness_pr_style_results$error)) {
+  cat("")
+} else {
+  unaware_row <- awareness_pr_style_results$summary %>%
+    dplyr::filter(awareness_status == "Unaware / unsure") %>%
+    dplyr::slice(1)
+
+  cat(
+    paste0(
+      "Among donors who were unaware or unsure of their A1c status before donation, A1c testing still identified ",
+      scales::comma(unaware_row$diabetes_cases),
+      " donors with diabetes among ",
+      scales::comma(unaware_row$donors_screened),
+      " screened (precision ",
+      scales::percent(unaware_row$precision, accuracy = 0.1),
+      "). Although this yield was lower than in donors who were already aware of their A1c status, this subgroup still contributed ",
+      scales::percent(unaware_row$recall, accuracy = 0.1),
+      " of all detected diabetes cases, supporting the value of A1c testing for uncovering a meaningful burden of potentially unrecognized diabetes."
+    )
+  )
+}
+```
+
+#### decision tree for diabetes prevalence
+```{r decision-tree-prep, include=FALSE}
+survey_tree_results <- tryCatch({
+  if (inherits(survey_geo_cross_section, "list") && !is.null(survey_geo_cross_section$error)) {
+    stop(survey_geo_cross_section$error)
+  }
+
+  donor_tree_input <- survey_geo_cross_section %>%
+    dplyr::mutate(
+      statefp = substr(GEOID, 1, 2),
+      region = dplyr::case_when(
+        statefp %in% c("09", "23", "25", "33", "44", "50", "34", "36", "42") ~ "Northeast",
+        statefp %in% c("17", "18", "26", "39", "55", "19", "20", "27", "29", "31", "38", "46") ~ "Midwest",
+        statefp %in% c("10", "11", "12", "13", "24", "37", "45", "51", "54", "01", "21", "28", "47", "05", "22", "40", "48") ~ "South",
+        statefp %in% c("04", "08", "16", "30", "32", "35", "49", "56", "02", "06", "15", "41", "53") ~ "West",
+        TRUE ~ NA_character_
+      ),
+      cardiorespiratory_history = dplyr::case_when(
+        cardiorespiratory == 1 ~ "History of heart/lung condition",
+        cardiorespiratory == 0 ~ "No heart/lung condition",
+        TRUE ~ NA_character_
+      ),
+      coagulopathy_history = dplyr::case_when(
+        coagulopathy == 1 ~ "History of coagulopathy",
+        coagulopathy == 0 ~ "No coagulopathy",
+        TRUE ~ NA_character_
+      ),
+      anticoagulant_use = dplyr::case_when(
+        anticoagulants == 1 ~ "On anticoagulants",
+        anticoagulants == 0 ~ "Not on anticoagulants",
+        TRUE ~ NA_character_
+      ),
+      deferral_med_history = dplyr::case_when(
+        deferral_meds == 1 ~ "On deferral medications",
+        deferral_meds == 0 ~ "Not on deferral medications",
+        TRUE ~ NA_character_
+      ),
+      splenectomy_history = dplyr::case_when(
+        splenectomy_tcpenia == 1 ~ "History of splenectomy/thrombocytopenia",
+        splenectomy_tcpenia == 0 ~ "No splenectomy/thrombocytopenia history",
+        TRUE ~ NA_character_
+      ),
+      diabetes_flag = as.numeric(glycemic_category == "Diabetes"),
+      age_group = factor(age_group, levels = c("-29", "30-54", "55-")),
+      gender = factor(gender, levels = c("F", "M")),
+      raceeth = factor(raceeth, levels = c("White", "Black", "Hispanic Origin", "Asian/AIAN/other")),
+      awareness_status = factor(awareness_status, levels = c("Aware", "Unaware / unsure")),
+      donor_type = factor(donor_type, levels = c("First-time donor", "Repeat donor")),
+      region = factor(region, levels = c("Northeast", "Midwest", "South", "West")),
+      urban_rural_group = factor(urban_rural_group, levels = c("Urban", "Rural")),
+      combined_hypertension_status = factor(
+        combined_hypertension_status,
+        levels = c("Non-hypertensive", "Hypertensive")
+      ),
+      cancer_history = factor(cancer_history, levels = c("No history of cancer", "History of cancer")),
+      cardiorespiratory_history = factor(
+        cardiorespiratory_history,
+        levels = c("No heart/lung condition", "History of heart/lung condition")
+      ),
+      coagulopathy_history = factor(
+        coagulopathy_history,
+        levels = c("No coagulopathy", "History of coagulopathy")
+      ),
+      anticoagulant_use = factor(
+        anticoagulant_use,
+        levels = c("Not on anticoagulants", "On anticoagulants")
+      ),
+      deferral_med_history = factor(
+        deferral_med_history,
+        levels = c("Not on deferral medications", "On deferral medications")
+      ),
+      splenectomy_history = factor(
+        splenectomy_history,
+        levels = c("No splenectomy/thrombocytopenia history", "History of splenectomy/thrombocytopenia")
+      )
+    ) %>%
+    dplyr::filter(
+      !is.na(diabetes_flag),
+      !is.na(age_group),
+      !is.na(gender),
+      !is.na(raceeth),
+      !is.na(awareness_status),
+      !is.na(donor_type),
+      !is.na(region),
+      !is.na(urban_rural_group),
+      !is.na(combined_hypertension_status),
+      !is.na(cancer_history),
+      !is.na(cardiorespiratory_history),
+      !is.na(coagulopathy_history),
+      !is.na(anticoagulant_use),
+      !is.na(deferral_med_history),
+      !is.na(splenectomy_history)
+    )
+
+  if (nrow(donor_tree_input) < 1000) {
+    stop("Too few complete-case survey-linked donors were available for decision tree analysis.")
+  }
+
+  tree_formula <- diabetes_flag ~ age_group + gender + raceeth + awareness_status + donor_type +
+    region + urban_rural_group + combined_hypertension_status + cancer_history +
+    cardiorespiratory_history + coagulopathy_history + anticoagulant_use +
+    deferral_med_history + splenectomy_history
+
+  set.seed(42)
+  training_n <- min(50000, nrow(donor_tree_input))
+  training_idx <- sample.int(nrow(donor_tree_input), size = training_n)
+  tree_training_data <- donor_tree_input[training_idx, , drop = FALSE]
+
+  tree_fit <- rpart::rpart(
+    formula = tree_formula,
+    data = tree_training_data,
+    method = "anova",
+    control = rpart::rpart.control(
+      cp = 0.0005,
+      minsplit = 400,
+      minbucket = 150,
+      maxdepth = 5,
+      xval = 5
+    )
+  )
+
+  if (nrow(tree_fit$frame) <= 1) {
+    tree_fit <- rpart::rpart(
+      formula = tree_formula,
+      data = tree_training_data,
+      method = "anova",
+      control = rpart::rpart.control(
+        cp = 0.0001,
+        minsplit = 200,
+        minbucket = 80,
+        maxdepth = 6,
+        xval = 5
+      )
+    )
+  }
+
+  cp_table <- as.data.frame(tree_fit$cptable)
+  best_cp_row <- which.min(cp_table$xerror)
+  pruned_tree <- rpart::prune(tree_fit, cp = cp_table[best_cp_row, "CP"])
+
+  donor_tree_input <- donor_tree_input %>%
+    dplyr::mutate(
+      node_id = rpart:::pred.rpart(
+        pruned_tree,
+        rpart:::rpart.matrix(
+          stats::model.frame(
+            stats::delete.response(pruned_tree$terms),
+            donor_tree_input,
+            na.action = stats::na.pass,
+            xlev = attr(pruned_tree, "xlevels")
+          )
+        )
+      )
+    )
+
+  tree_terminal_summary <- donor_tree_input %>%
+    dplyr::group_by(node_id) %>%
+    dplyr::summarise(
+      donors = dplyr::n(),
+      diabetes_pct = mean(diabetes_flag, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    dplyr::arrange(dplyr::desc(diabetes_pct), dplyr::desc(donors)) %>%
+    dplyr::mutate(
+      terminal_node = paste0("Node ", node_id),
+      donor_share = donors / sum(donors)
+    )
+
+  tree_terminal_profiles <- donor_tree_input %>%
+    dplyr::count(
+      node_id, age_group, gender, raceeth, awareness_status, donor_type, region, urban_rural_group,
+      combined_hypertension_status, cancer_history, cardiorespiratory_history,
+      name = "donors"
+    ) %>%
+    dplyr::group_by(node_id) %>%
+    dplyr::slice_max(order_by = donors, n = 1, with_ties = FALSE) %>%
+    dplyr::ungroup() %>%
+    dplyr::transmute(
+      node_id,
+      `Age group` = age_group,
+      Gender = gender,
+      `Race/ethnicity` = raceeth,
+      `Awareness status` = awareness_status,
+      `Donor type` = donor_type,
+      Region = region,
+      `County type` = urban_rural_group,
+      `Hypertension status` = combined_hypertension_status,
+      `Cancer history` = cancer_history,
+      `Heart/lung condition` = cardiorespiratory_history
+    ) %>%
+    dplyr::right_join(
+      tree_terminal_summary %>% dplyr::select(node_id, terminal_node),
+      by = "node_id"
+    ) %>%
+    dplyr::select(terminal_node, dplyr::everything(), -node_id)
+
+  tree_variable_importance_source <- if (!is.null(pruned_tree$variable.importance)) {
+    pruned_tree$variable.importance
+  } else {
+    tree_fit$variable.importance
+  }
+
+  tree_variable_importance <- if (is.null(tree_variable_importance_source)) {
+    tibble::tibble(
+      variable = character(),
+      importance = numeric(),
+      relative_importance = numeric()
+    )
+  } else {
+    tibble::tibble(
+      variable = names(tree_variable_importance_source),
+      importance = as.numeric(tree_variable_importance_source)
+    ) %>%
+      dplyr::arrange(dplyr::desc(importance)) %>%
+      dplyr::mutate(relative_importance = importance / max(importance))
+  }
+
+  list(
+    donor_tree_input = donor_tree_input,
+    pruned_tree = pruned_tree,
+    tree_has_splits = nrow(pruned_tree$frame) > 1,
+    tree_variable_importance = tree_variable_importance
+  )
+}, error = function(e) {
+  list(error = conditionMessage(e))
+})
+```
+
+```{r decision-tree-output, results='asis', fig.width=12, fig.height=8}
+if (!is.null(survey_tree_results$error)) {
+  cat(
+    "Decision tree analysis unavailable.\n\n",
+    "Reason: ", survey_tree_results$error, "\n",
+    sep = ""
+  )
+} else {
+  cat(
+    paste0(
+      "The survey-response decision tree used ",
+      scales::comma(nrow(survey_tree_results$donor_tree_input)),
+      " complete-case screening observations."
+    ),
+    "\n\n"
+  )
+
+  if (nrow(survey_tree_results$tree_variable_importance) > 0) {
+    print(
+      knitr::kable(
+        survey_tree_results$tree_variable_importance %>%
+          dplyr::mutate(
+            importance = round(importance, 2),
+            relative_importance = scales::percent(relative_importance, accuracy = 0.1)
+          ) %>%
+          dplyr::rename(
+            Variable = variable,
+            Importance = importance,
+            `Relative importance` = relative_importance
+          ),
+        caption = "Variable importance from the survey-response donor decision tree."
+      )
+    )
+  }
+}
+```
+
+```{r decision-tree-plot, fig.width=13, fig.height=9}
+if (!is.null(survey_tree_results$error)) {
+  plot.new()
+  text(0.5, 0.55, "Decision tree figure unavailable.", cex = 1.1)
+  text(0.5, 0.45, paste("Reason:", survey_tree_results$error), cex = 0.9)
+} else {
+  if (isTRUE(survey_tree_results$tree_has_splits)) {
+    if (requireNamespace("rpart.plot", quietly = TRUE)) {
+      rpart.plot::rpart.plot(
+        survey_tree_results$pruned_tree,
+        type = 2,
+        extra = 0,
+        under = TRUE,
+        fallen.leaves = TRUE,
+        tweak = 1.05,
+        digits = 3,
+        box.palette = "RdYlGn",
+        branch.lty = 1,
+        shadow.col = 0,
+        nn = FALSE,
+        main = "Decision tree for diabetes prevalence in the survey-response subgroup"
+      )
+    } else {
+      plot(
+        survey_tree_results$pruned_tree,
+        uniform = TRUE,
+        margin = 0.08,
+        main = "Decision tree for diabetes prevalence in the survey-response subgroup"
+      )
+      text(survey_tree_results$pruned_tree, use.n = TRUE, all = TRUE, cex = 0.72)
+    }
+  } else {
+    plot.new()
+    text(0.5, 0.56, "The pruned decision tree did not retain any splits in this session.", cex = 1.0)
+  }
+
+  if (nrow(survey_tree_results$tree_variable_importance) > 0) {
+    print(
+      ggplot(
+        survey_tree_results$tree_variable_importance %>%
+          dplyr::slice_max(order_by = importance, n = 10),
+        aes(x = stats::reorder(variable, importance), y = importance)
+      ) +
+        geom_col(fill = "#B35806", width = 0.72) +
+        coord_flip() +
+        labs(
+          title = "Decision-tree variable importance",
+          subtitle = "Top predictors contributing to diabetes segmentation in the survey-response subgroup",
+          x = NULL,
+          y = "Importance"
+        ) +
+        theme_minimal(base_size = 11) +
+        theme(
+          panel.grid.minor = element_blank(),
+          panel.grid.major.y = element_blank(),
+          plot.title.position = "plot"
+        )
+    )
+  }
+}
+```
+
+#### diabetes hotspot map
+##### static map
+```{r hotspot-map-prep, include=FALSE}
+hotspot_map_data <- tryCatch({
+  if (!is.null(geo_context$error)) {
+    stop(geo_context$error)
+  }
+
+  hotspot_min_donors <- 20L
+
+  diabetes_geo <- survey_geo_cross_section %>%
+    dplyr::filter(!is.na(GEOID), !is.na(glycemic_category), !is.na(awareness_status)) %>%
+    dplyr::mutate(
+      diabetes_flag = as.integer(glycemic_category == "Diabetes"),
+      age_55_plus = dplyr::case_when(
+        !is.na(age) ~ as.numeric(age >= 55),
+        age_group == "55-" ~ 1,
+        age_group %in% c("-29", "30-54") ~ 0,
+        TRUE ~ NA_real_
+      ),
+      obese_flag = dplyr::case_when(
+        !is.na(BMI) & suppressWarnings(as.numeric(BMI)) >= 30 ~ 1,
+        is.na(BMI) & stringr::str_to_lower(trimws(as.character(BMI_cat))) %in% c("obese", "morbid obesity", "morbid obestiy") ~ 1,
+        !is.na(BMI) ~ 0,
+        TRUE ~ NA_real_
+      )
+    )
+
+  county_diabetes <- diabetes_geo %>%
+    dplyr::group_by(awareness_status, GEOID) %>%
+    dplyr::summarise(
+      n_donors = dplyr::n(),
+      diabetes_prev = 100 * mean(diabetes_flag, na.rm = TRUE),
+      median_age = if (all(is.na(age))) NA_real_ else median(age, na.rm = TRUE),
+      pct_age_55_plus = if (all(is.na(age_55_plus))) NA_real_ else 100 * mean(age_55_plus, na.rm = TRUE),
+      pct_obese = if (all(is.na(obese_flag))) NA_real_ else 100 * mean(obese_flag, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  hotspot_class <- dplyr::bind_rows(lapply(
+    levels(droplevels(diabetes_geo$awareness_status)),
+    function(aw_level) {
+      subgroup_counties <- county_diabetes %>%
+        dplyr::filter(awareness_status == aw_level)
+
+      hotspot_input <- geo_context$counties_sf %>%
+        dplyr::left_join(subgroup_counties, by = "GEOID") %>%
+        dplyr::filter(!is.na(diabetes_prev), n_donors >= hotspot_min_donors)
+
+      if (nrow(hotspot_input) < 3) {
+        return(
+          subgroup_counties %>%
+            dplyr::transmute(
+              awareness_status,
+              GEOID,
+              hotspot = "Not significant"
+            )
+        )
+      }
+
+      hotspot_eval <- tryCatch({
+        county_nb <- spdep::poly2nb(sf::st_make_valid(hotspot_input), queen = TRUE)
+        county_lw <- spdep::nb2listw(county_nb, style = "W", zero.policy = TRUE)
+        hotspot_input$gi_star <- as.numeric(
+          spdep::localG(hotspot_input$diabetes_prev, county_lw, zero.policy = TRUE)
+        )
+        hotspot_input
+      }, error = function(e) {
+        hotspot_input$gi_star <- NA_real_
+        hotspot_input
+      })
+
+      hotspot_eval %>%
+        sf::st_drop_geometry() %>%
+        dplyr::transmute(
+          awareness_status,
+          GEOID,
+          hotspot = dplyr::case_when(
+            gi_star >= 1.96 ~ "Hot spot",
+            gi_star <= -1.96 ~ "Cold spot",
+            TRUE ~ "Not significant"
+          )
+        )
+    }
+  ))
+
+  county_awareness_base <- geo_context$counties_sf %>%
+    dplyr::mutate(dummy_join_key = 1L) %>%
+    dplyr::left_join(
+      tibble::tibble(
+        dummy_join_key = 1L,
+        awareness_status = factor(c("Aware", "Unaware / unsure"), levels = c("Aware", "Unaware / unsure"))
+      ),
+      by = "dummy_join_key"
+    ) %>%
+    dplyr::select(-dummy_join_key)
+
+  county_map <- county_awareness_base %>%
+    dplyr::left_join(county_diabetes, by = c("awareness_status", "GEOID")) %>%
+    dplyr::left_join(geo_context$urban_rural_county_lookup, by = "GEOID") %>%
+    dplyr::left_join(geo_context$svi_county, by = "GEOID") %>%
+    dplyr::left_join(hotspot_class, by = c("awareness_status", "GEOID")) %>%
+    dplyr::mutate(
+      hotspot = dplyr::case_when(
+        is.na(n_donors) ~ "No donor data",
+        n_donors < hotspot_min_donors ~ "Insufficient donor count",
+        TRUE ~ hotspot
+      ),
+      hotspot = factor(
+        hotspot,
+        levels = c("Hot spot", "Cold spot", "Not significant", "Insufficient donor count", "No donor data")
+      ),
+      county_name = .data[["NAME"]],
+      state_abbrev = .data[["STUSPS"]],
+      county_label = paste0(.data[["NAME"]], ", ", .data[["STUSPS"]]),
+      popup_html = dplyr::case_when(
+        is.na(n_donors) ~ paste0(
+          "<strong>County:</strong> ", county_name,
+          "<br/><strong>State:</strong> ", state_abbrev,
+          "<br/><strong>Awareness group:</strong> ", awareness_status,
+          "<br/>No donor data available."
+        ),
+        TRUE ~ paste0(
+          "<strong>County:</strong> ", county_name,
+          "<br/><strong>State:</strong> ", state_abbrev,
+          "<br/><strong>Awareness group:</strong> ", awareness_status,
+          "<br/><strong>Diabetes prevalence:</strong> ", scales::percent(diabetes_prev / 100, accuracy = 0.1),
+          "<br/><strong>Survey-linked donors:</strong> ", scales::comma(n_donors),
+          "<br/><strong>County pattern:</strong> ", as.character(hotspot)
+        )
+      ),
+      hover_label = paste0(
+        "<strong>", county_name, ", ", state_abbrev, "</strong>",
+        "<br/>Click for diabetes prevalence"
+      )
+    )
+
+  diabetes_pal <- leaflet::colorNumeric(
+    palette = c("#fff5eb", "#fdd0a2", "#f16913", "#b30000"),
+    domain = county_map$diabetes_prev,
+    na.color = "#F7F7F7"
+  )
+
+  county_map <- county_map %>%
+    dplyr::mutate(
+      fill_color = diabetes_pal(diabetes_prev),
+      hotspot_fill_color = dplyr::case_when(
+        hotspot == "Hot spot" ~ "#B5413C",
+        hotspot == "Cold spot" ~ "#4E79A7",
+        hotspot == "Not significant" ~ "#D9D9D9",
+        hotspot == "Insufficient donor count" ~ "#F2E6C9",
+        hotspot == "No donor data" ~ "#F7F7F7",
+        TRUE ~ "#F7F7F7"
+      )
+    )
+
+  list(
+    hotspot_county_map_plot = tigris::shift_geometry(
+      county_map %>% dplyr::filter(!is.na(n_donors), n_donors >= hotspot_min_donors),
+      position = "outside"
+    ),
+    county_map_leaflet = simplify_leaflet_sf(
+      tigris::shift_geometry(
+        county_map %>% dplyr::filter(!is.na(n_donors), n_donors >= hotspot_min_donors),
+        position = "outside"
+      ),
+      keep_cols = c("awareness_status", "county_label", "county_name", "state_abbrev", "diabetes_prev", "n_donors", "hotspot", "popup_html", "hover_label", "fill_color", "hotspot_fill_color"),
+      tolerance_m = 2500
+    ),
+    states_plot = tigris::shift_geometry(geo_context$states_sf, position = "outside"),
+    states_leaflet = simplify_leaflet_sf(
+      tigris::shift_geometry(geo_context$states_sf, position = "outside"),
+      keep_cols = c("STUSPS"),
+      tolerance_m = 5000
+    ),
+    diabetes_pal = diabetes_pal,
+    hotspot_min_donors = hotspot_min_donors
+  )
+}, error = function(e) {
+  list(error = conditionMessage(e))
+})
+```
+
+```{r hotspot-map, fig.width=12, fig.height=7}
+if (!is.null(hotspot_map_data$error)) {
+  plot.new()
+  text(
+    0.5, 0.58,
+    "The diabetes hotspot map could not be rendered in this session.",
+    cex = 1.1
+  )
+  text(
+    0.5, 0.48,
+    paste("Reason:", hotspot_map_data$error),
+    cex = 0.9
+  )
+} else {
+  ggplot(hotspot_map_data$hotspot_county_map_plot) +
+    geom_sf(aes(fill = hotspot), color = NA) +
+    geom_sf(data = hotspot_map_data$states_plot, fill = NA, color = "white", linewidth = 0.15) +
+    scale_fill_manual(
+      values = c(
+        "Hot spot" = "#B5413C",
+        "Cold spot" = "#4E79A7",
+        "Not significant" = "#D9D9D9",
+        "Insufficient donor count" = "#F2E6C9",
+        "No donor data" = "#F7F7F7"
+      ),
+      drop = FALSE
+    ) +
+    labs(
+      title = "County hot spots of diabetes prevalence by prior awareness status",
+      subtitle = paste0(
+        "Survey-linked screening observations aggregated by county within each awareness group; local clustering evaluated only in counties with at least ",
+        hotspot_map_data$hotspot_min_donors,
+        " subgroup donors"
+      ),
+      fill = "County pattern",
+      caption = paste0(
+        "Only counties with at least ",
+        hotspot_map_data$hotspot_min_donors,
+        " survey-linked screening observations within the awareness subgroup are shown."
+      )
+    ) +
+    facet_wrap(~ awareness_status) +
+    theme_void(base_size = 12) +
+    theme(
+      legend.position = "right",
+      plot.title.position = "plot",
+      plot.caption.position = "plot"
+    )
+}
+```
+
+##### interactive map
+Click a county to view the county, state, diabetes prevalence, and hotspot classification.
+
+```{r hotspot-map-interactive}
+if (!is.null(hotspot_map_data$error)) {
+  htmltools::tags$div(
+    style = "padding: 12px; border: 1px solid #dddddd; background: #fafafa;",
+    htmltools::tags$strong("Interactive map unavailable."),
+    htmltools::tags$div(paste("Reason:", hotspot_map_data$error))
+  )
+} else {
+  county_map_leaflet <- hotspot_map_data$county_map_leaflet
+
+  leaflet::leaflet(
+    width = "100%",
+    height = 680,
+    options = leaflet::leafletOptions(minZoom = 3, zoomSnap = 0.25)
+  ) %>%
+    leaflet::addProviderTiles("CartoDB.Positron") %>%
+    leaflet::addPolygons(
+      data = county_map_leaflet %>% dplyr::filter(awareness_status == "Aware"),
+      group = "Aware",
+      fillColor = ~ hotspot_fill_color,
+      fillOpacity = 0.88,
+      color = "white",
+      weight = 0.4,
+      smoothFactor = 0.2,
+      label = ~ lapply(hover_label, htmltools::HTML),
+      labelOptions = leaflet::labelOptions(
+        direction = "auto",
+        style = list(
+          "font-weight" = "normal",
+          "padding" = "6px 8px"
+        ),
+        textsize = "13px"
+      ),
+      popup = ~ lapply(popup_html, htmltools::HTML),
+      highlightOptions = leaflet::highlightOptions(
+        weight = 1.1,
+        color = "#2F2F2F",
+        fillOpacity = 0.95,
+        bringToFront = TRUE
+      )
+    ) %>%
+    leaflet::addPolygons(
+      data = county_map_leaflet %>% dplyr::filter(awareness_status == "Unaware / unsure"),
+      group = "Unaware / unsure",
+      fillColor = ~ hotspot_fill_color,
+      fillOpacity = 0.88,
+      color = "white",
+      weight = 0.4,
+      smoothFactor = 0.2,
+      label = ~ lapply(hover_label, htmltools::HTML),
+      labelOptions = leaflet::labelOptions(
+        direction = "auto",
+        style = list(
+          "font-weight" = "normal",
+          "padding" = "6px 8px"
+        ),
+        textsize = "13px"
+      ),
+      popup = ~ lapply(popup_html, htmltools::HTML),
+      highlightOptions = leaflet::highlightOptions(
+        weight = 1.1,
+        color = "#2F2F2F",
+        fillOpacity = 0.95,
+        bringToFront = TRUE
+      )
+    ) %>%
+    leaflet::addPolylines(
+      data = hotspot_map_data$states_leaflet,
+      color = "#FFFFFF",
+      weight = 0.5,
+      opacity = 0.9
+    ) %>%
+    leaflet::addLegend(
+      position = "bottomright",
+      colors = c("#B5413C", "#4E79A7", "#D9D9D9"),
+      labels = c("Hot spot", "Cold spot", "Not significant"),
+      opacity = 0.9,
+      title = "County pattern"
+    ) %>%
+    leaflet::addLayersControl(
+      baseGroups = c("Aware", "Unaware / unsure"),
+      options = leaflet::layersControlOptions(collapsed = FALSE)
+    ) %>%
+    leaflet::hideGroup("Unaware / unsure") %>%
+    leaflet::setView(lng = -96, lat = 38, zoom = 4)
+}
+```
+
+#### disease progression model
+```{r disease-progression-prep, include=FALSE}
+repeat_results <- tryCatch({
+  repeat_source <- a1c_all_a1cdemo %>%
+    dplyr::filter(id %in% survey_responder_ids) %>%
+    dplyr::left_join(survey_donor_awareness_lookup, by = "id") %>%
+    dplyr::mutate(
+      `Donation Date` = as.Date(.data[["Donation Date"]]),
+      a1c = as.numeric(.data[["ARC A1C Results"]]),
+      raceeth = recode_raceeth(raceeth = NA_character_, race = race),
+      gender = dplyr::if_else(trimws(as.character(gender)) == "", NA_character_, as.character(gender))
+    )
+
+  a1c_repeat_daily <- repeat_source %>%
+    dplyr::filter(!is.na(a1c), !is.na(id), !is.na(.data[["Donation Date"]])) %>%
+    dplyr::group_by(id, `Donation Date`) %>%
+    dplyr::summarise(
+      a1c = max(a1c, na.rm = TRUE),
+      gender = dplyr::first(gender[!is.na(gender)], default = NA_character_),
+      raceeth = dplyr::first(raceeth[!is.na(raceeth)], default = NA_character_),
+      donor_awareness_status = dplyr::first(
+        donor_awareness_status[!is.na(donor_awareness_status)],
+        default = NA_character_
+      ),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      glycemic_category = dplyr::case_when(
+        a1c < 5.7 ~ "Normoglycemia",
+        a1c >= 5.7 & a1c < 6.5 ~ "Prediabetes",
+        a1c >= 6.5 ~ "Diabetes"
+      ),
+      glycemic_category = factor(
+        glycemic_category,
+        levels = c("Normoglycemia", "Prediabetes", "Diabetes")
+      ),
+      donor_awareness_status = factor(
+        donor_awareness_status,
+        levels = c("Aware", "Unaware / unsure", "Mixed awareness responses")
+      )
+    )
+
+  a1c_repeat_subset <- a1c_repeat_daily %>%
+    dplyr::arrange(id, .data[["Donation Date"]]) %>%
+    dplyr::add_count(id, name = "n_obs") %>%
+    dplyr::filter(n_obs > 1) %>%
+    dplyr::group_by(id) %>%
+    dplyr::mutate(
+      visit_num = dplyr::row_number(),
+      interval_days = as.numeric(.data[["Donation Date"]] - dplyr::lag(.data[["Donation Date"]])),
+      cum_years = as.numeric(.data[["Donation Date"]] - dplyr::first(.data[["Donation Date"]])) / 365.25,
+      status = dplyr::case_when(
+        glycemic_category == "Normoglycemia" ~ 1L,
+        glycemic_category == "Prediabetes" ~ 2L,
+        glycemic_category == "Diabetes" ~ 3L
+      )
+    ) %>%
+    dplyr::ungroup()
+
+  repeat_awareness_summary <- a1c_repeat_subset %>%
+    dplyr::distinct(id, donor_awareness_status) %>%
+    dplyr::count(donor_awareness_status, name = "repeat_donors")
+
+  analysis_levels <- c("Aware", "Unaware / unsure")
+  repeat_state_labels <- c("Normoglycemia", "Prediabetes", "Diabetes")
+  repeat_probability_sankey_nodes <- tibble::tibble(
+    id = c(
+      "current_normoglycemia", "current_prediabetes", "current_diabetes",
+      "next_normoglycemia", "next_prediabetes", "next_diabetes"
+    ),
+    name = c(
+      "Current: Normoglycemia", "Current: Prediabetes", "Current: Diabetes",
+      "One year: Normoglycemia", "One year: Prediabetes", "One year: Diabetes"
+    )
+  )
+
+  build_repeat_group_result <- function(group_label) {
+    subgroup_repeat <- a1c_repeat_subset %>%
+      dplyr::filter(donor_awareness_status == group_label)
+
+    if (dplyr::n_distinct(subgroup_repeat$id) < 10) {
+      return(list(error = paste("Too few repeat donors were available in the", group_label, "group.")))
+    }
+
+    set.seed(42)
+    repeat_model_ids <- sample(
+      unique(subgroup_repeat$id),
+      size = min(5000, dplyr::n_distinct(subgroup_repeat$id))
+    )
+
+    a1c_repeat_model_data <- subgroup_repeat %>%
+      dplyr::filter(id %in% repeat_model_ids)
+
+    repeat_q_init <- rbind(
+      c(0, 0.10, 0.02),
+      c(0.06, 0, 0.12),
+      c(0.03, 0.04, 0)
+    )
+
+    a1c_repeat_msm <- msm::msm(
+      status ~ cum_years,
+      subject = id,
+      data = a1c_repeat_model_data,
+      qmatrix = repeat_q_init,
+      deathexact = FALSE,
+      exacttimes = TRUE,
+      control = list(trace = 0, REPORT = 1, maxit = 500)
+    )
+
+    repeat_pmatrix_1y <- msm::pmatrix.msm(a1c_repeat_msm, t = 1, ci = "none")
+    repeat_p_estimate <- if (is.list(repeat_pmatrix_1y) && !is.null(repeat_pmatrix_1y$estimate)) {
+      repeat_pmatrix_1y$estimate
+    } else {
+      repeat_pmatrix_1y
+    }
+
+    repeat_p_raw_mat <- as.matrix(repeat_p_estimate)
+    repeat_p_mat <- matrix(as.numeric(repeat_p_raw_mat), nrow = 3, ncol = 3)
+    rownames(repeat_p_mat) <- repeat_state_labels
+    colnames(repeat_p_mat) <- repeat_state_labels
+
+    repeat_p_tbl <- tibble::tibble(
+      `Current state` = rownames(repeat_p_mat),
+      Normoglycemia = round(repeat_p_mat[, 1], 3),
+      Prediabetes = round(repeat_p_mat[, 2], 3),
+      Diabetes = round(repeat_p_mat[, 3], 3)
+    )
+
+    repeat_observed_transition_shares <- subgroup_repeat %>%
+      dplyr::arrange(id, .data[["Donation Date"]], visit_num) %>%
+      dplyr::group_by(id) %>%
+      dplyr::transmute(
+        from_state = as.character(glycemic_category),
+        to_state = dplyr::lead(as.character(glycemic_category))
+      ) %>%
+      dplyr::ungroup() %>%
+      dplyr::filter(!is.na(from_state), !is.na(to_state)) %>%
+      dplyr::count(from_state, to_state, name = "n_transitions") %>%
+      tidyr::complete(
+        from_state = repeat_state_labels,
+        to_state = repeat_state_labels,
+        fill = list(n_transitions = 0)
+      ) %>%
+      dplyr::group_by(from_state) %>%
+      dplyr::mutate(
+        from_total = sum(n_transitions),
+        observed_share = dplyr::if_else(from_total > 0, n_transitions / from_total, NA_real_),
+        observed_pct_label = scales::percent(observed_share, accuracy = 0.1)
+      ) %>%
+      dplyr::ungroup() %>%
+      dplyr::select(from_state, to_state, n_transitions, observed_share, observed_pct_label)
+
+    repeat_probability_sankey <- tibble::as_tibble(
+      repeat_p_mat,
+      rownames = "from_state"
+    ) %>%
+      tidyr::pivot_longer(
+        cols = -from_state,
+        names_to = "to_state",
+        values_to = "probability"
+      ) %>%
+      dplyr::left_join(
+        repeat_observed_transition_shares,
+        by = c("from_state", "to_state")
+      ) %>%
+      dplyr::mutate(
+        from = dplyr::case_when(
+          from_state == "Normoglycemia" ~ "current_normoglycemia",
+          from_state == "Prediabetes" ~ "current_prediabetes",
+          from_state == "Diabetes" ~ "current_diabetes"
+        ),
+        to = dplyr::case_when(
+          to_state == "Normoglycemia" ~ "next_normoglycemia",
+          to_state == "Prediabetes" ~ "next_prediabetes",
+          to_state == "Diabetes" ~ "next_diabetes"
+        ),
+        model_pct_label = scales::percent(probability, accuracy = 0.1),
+        link_group = dplyr::case_when(
+          to_state == "Diabetes" ~ "to_diabetes",
+          to_state == "Normoglycemia" ~ "to_normoglycemia",
+          TRUE ~ "to_prediabetes"
+        ),
+        source_rank = match(from_state, repeat_state_labels),
+        target_rank = match(to_state, repeat_state_labels),
+        label_pos = dplyr::case_when(
+          from_state == "Prediabetes" & to_state == "Normoglycemia" ~ 0.68,
+          target_rank < source_rank ~ 0.34,
+          target_rank > source_rank ~ 0.86,
+          TRUE ~ 0.58
+        ),
+        label_dy = dplyr::case_when(
+          target_rank == 1L ~ -6,
+          target_rank == 2L ~ 12,
+          TRUE ~ 24
+        ),
+        probability_value = 100 * probability
+      ) %>%
+      dplyr::select(
+        from_state, to_state, from, to, probability, probability_value,
+        model_pct_label, n_transitions, observed_pct_label, label_pos, label_dy, link_group
+      )
+
+    list(
+      repeat_donors = dplyr::n_distinct(subgroup_repeat$id),
+      repeat_p_tbl = repeat_p_tbl,
+      repeat_probability_sankey = repeat_probability_sankey
+    )
+  }
+
+  by_awareness <- lapply(analysis_levels, build_repeat_group_result)
+  names(by_awareness) <- analysis_levels
+
+  list(
+    a1c_repeat_subset = a1c_repeat_subset,
+    repeat_awareness_summary = repeat_awareness_summary,
+    repeat_probability_sankey_nodes = repeat_probability_sankey_nodes,
+    by_awareness = by_awareness
+  )
+}, error = function(e) {
+  list(error = conditionMessage(e))
+})
+```
+
+```{r disease-progression-table, results='asis'}
+if (!is.null(repeat_results$error)) {
+  cat("Disease progression model unavailable.\n\nReason:", repeat_results$error)
+} else {
+  print(
+    knitr::kable(
+      repeat_results$repeat_awareness_summary %>%
+        dplyr::mutate(repeat_donors = scales::comma(repeat_donors)),
+      col.names = c("Donor-level awareness status", "Repeat donors"),
+      caption = "Repeat-donor counts by donor-level awareness status."
+    )
+  )
+
+  cat("\n\n")
+
+  for (group_label in names(repeat_results$by_awareness)) {
+    group_result <- repeat_results$by_awareness[[group_label]]
+    cat("#### ", group_label, "\n\n", sep = "")
+
+    if (!is.null(group_result$error)) {
+      cat(group_result$error, "\n\n")
+    } else {
+      cat(
+        paste0(
+          "Estimated one-year transition probability matrix for ",
+          scales::comma(group_result$repeat_donors),
+          " repeat donors in the ",
+          group_label,
+          " group."
+        ),
+        "\n\n"
+      )
+
+      print(
+        knitr::kable(
+          group_result$repeat_p_tbl,
+          caption = paste("Estimated one-year transition probability matrix:", group_label)
+        )
+      )
+
+      cat("\n\n")
+    }
+  }
+}
+```
+
+```{r disease-progression-sankey, results='asis'}
+if (!is.null(repeat_results$error)) {
+  cat("Probability-based Sankey unavailable.\n\nReason:", repeat_results$error)
+} else if (knitr::is_html_output() && requireNamespace("networkD3", quietly = TRUE)) {
+  sankey_panels <- lapply(names(repeat_results$by_awareness), function(group_label) {
+    group_result <- repeat_results$by_awareness[[group_label]]
+
+    if (!is.null(group_result$error)) {
+      return(
+        htmltools::tagList(
+          htmltools::tags$div(style = "font-weight:600; margin: 8px 0 6px 0;", group_label),
+          htmltools::tags$div(group_result$error)
+        )
+      )
+    }
+
+    repeat_probability_sankey <- group_result$repeat_probability_sankey %>%
+      dplyr::mutate(
+        tooltip_text = paste0(
+          repeat_results$repeat_probability_sankey_nodes$name[match(from, repeat_results$repeat_probability_sankey_nodes$id)],
+          " -> ",
+          repeat_results$repeat_probability_sankey_nodes$name[match(to, repeat_results$repeat_probability_sankey_nodes$id)],
+          "\nObserved donor share: ", observed_pct_label,
+          "\nObserved transitions: ", scales::comma(n_transitions),
+          "\nModel one-year probability: ", model_pct_label
+        )
+      )
+
+    htmltools::tagList(
+      htmltools::tags$div(
+        style = "font-weight:600; margin: 8px 0 8px 0;",
+        paste("Probability-based Sankey with observed donor percentages only:", group_label)
+      ),
+      build_repeat_sankey_widget(
+        links_df = repeat_probability_sankey,
+        nodes_df = repeat_results$repeat_probability_sankey_nodes,
+        value_col = "probability_value",
+        band_label_col = "observed_pct_label",
+        units = "probability points"
+      ),
+      htmltools::tags$div(style = "height: 18px;")
+    )
+  })
+
+  htmltools::tagList(sankey_panels)
+} else {
+  for (group_label in names(repeat_results$by_awareness)) {
+    group_result <- repeat_results$by_awareness[[group_label]]
+    cat("#### ", group_label, "\n\n", sep = "")
+
+    if (!is.null(group_result$error)) {
+      cat(group_result$error, "\n\n")
+    } else {
+      print(
+        knitr::kable(
+          group_result$repeat_probability_sankey %>%
+            dplyr::transmute(
+              `From state` = from_state,
+              `To state` = to_state,
+              `Model one-year probability` = model_pct_label,
+              `Observed transitions` = scales::comma(n_transitions),
+              `Observed share of starting state` = observed_pct_label
+            ),
+          caption = paste(
+            "Model-based one-year transition probabilities with observed donor percentages:",
+            group_label
+          )
+        )
+      )
+
+      cat("\n\n")
+    }
+  }
+}
+```
